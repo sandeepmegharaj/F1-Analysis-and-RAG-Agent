@@ -7,10 +7,6 @@ Formula 1 analytical platform combining Databricks Lakehouse pipelines, Delta La
 
 ---
 
-## System Architecture
-
-![Formula 1 AI Data Engineering & Intelligent Q&A System](docs/images/f1_system_architecture.png)
-
 ---
 
 ## Data Engineering Architecture
