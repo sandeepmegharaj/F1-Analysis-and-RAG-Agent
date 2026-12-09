@@ -41,8 +41,14 @@ _INTRO_CSS = """
   justify-content: center;
   overflow: hidden;
   opacity: 1;
+  animation: introAutoDismiss 0.55s cubic-bezier(0.22, 1, 0.36, 1) 2.75s forwards;
   transition: opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.55s ease;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@keyframes introAutoDismiss {
+  from { opacity: 1; visibility: visible; pointer-events: auto; }
+  to { opacity: 0; visibility: hidden; pointer-events: none; }
 }
 
 .apex-intro-backdrop.is-hidden {
@@ -193,12 +199,10 @@ export default function (component) {
       backdrop.remove();
       return;
     }
+    window.sessionStorage.setItem(storageKey, token);
   } catch (_) {}
 
   const dismiss = () => {
-    try {
-      window.sessionStorage.setItem(storageKey, token);
-    } catch (_) {}
     backdrop.classList.add("is-hidden");
     const rm = window.setTimeout(() => {
       backdrop.remove();

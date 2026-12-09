@@ -5,6 +5,7 @@ import functools
 import hashlib
 import json
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,22 +28,28 @@ from .config import (
 KB = ROOT / "knowledge_base"
 DISTANCE_SPACE = "cosine"
 _STORE_CACHE: dict[str, Chroma] = {}
+_RAG_LOCK = threading.RLock()
 
 
 class LocalChromaEmbeddings(Embeddings):
     """Local ONNX MiniLM-L6-v2 embeddings provided by ChromaDB (384 dimensions)."""
 
     def __init__(self):
-        import chromadb.utils.embedding_functions as ef
+        self._fn = None
 
-        self._fn = ef.DefaultEmbeddingFunction()
+    def _get_fn(self):
+        if self._fn is None:
+            import chromadb.utils.embedding_functions as ef
+
+            self._fn = ef.DefaultEmbeddingFunction()
+        return self._fn
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        res = self._fn(texts)
+        res = self._get_fn()(texts)
         return [[float(v) for v in row] for row in res]
 
     def embed_query(self, text: str) -> list[float]:
-        res = self._fn([text])
+        res = self._get_fn()([text])
         return [float(v) for v in res[0]]
 
 
@@ -82,8 +89,7 @@ def _resolve_embeddings() -> tuple[Embeddings, str, int]:
             pass
 
     emb = LocalChromaEmbeddings()
-    vec = emb.embed_query("test")
-    return emb, "Local Chroma ONNX (all-MiniLM-L6-v2)", len(vec)
+    return emb, "Local Chroma ONNX (all-MiniLM-L6-v2)", 384
 
 
 def embeddings() -> Embeddings:
@@ -202,66 +208,67 @@ def _read_meta() -> dict[str, Any]:
 
 def build_index() -> dict[str, Any]:
     """Chunk knowledge files, generate embeddings, and persist a cosine-similarity ChromaDB index."""
-    docs = load_source_docs()
-    if not docs:
-        raise RuntimeError(f"No .md/.txt knowledge files found in {KB}.")
-    chunks = _split(docs)
-    if not chunks:
-        raise RuntimeError("Chunking produced no documents.")
+    with _RAG_LOCK:
+        docs = load_source_docs()
+        if not docs:
+            raise RuntimeError(f"No .md/.txt knowledge files found in {KB}.")
+        chunks = _split(docs)
+        if not chunks:
+            raise RuntimeError("Chunking produced no documents.")
 
-    db_path = chroma_dir()
-    collection_name = chroma_collection()
-    emb = embeddings()
-    emb_info = embedding_info()
-    fingerprint = _compute_fingerprint(docs)
+        db_path = chroma_dir()
+        collection_name = chroma_collection()
+        emb = embeddings()
+        emb_info = embedding_info()
+        fingerprint = _compute_fingerprint(docs)
 
-    _STORE_CACHE.clear()
-    db_path.mkdir(parents=True, exist_ok=True)
+        _STORE_CACHE.clear()
+        db_path.mkdir(parents=True, exist_ok=True)
 
-    # Delete existing collection (and rebuild cleanly with cosine distance space).
-    try:
-        client = chromadb.PersistentClient(path=str(db_path))
-        existing = [c.name for c in client.list_collections()]
-        if collection_name in existing:
-            client.delete_collection(name=collection_name)
-    except Exception:
-        # If ChromaDB state was corrupted or locked on an old layout, reset cleanly.
-        for child in db_path.iterdir():
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            elif child.name != ".index_meta.json":
-                child.unlink(missing_ok=True)
+        # Delete existing collection (and rebuild cleanly with cosine distance space).
+        try:
+            client = chromadb.PersistentClient(path=str(db_path))
+            existing = [c.name for c in client.list_collections()]
+            if collection_name in existing:
+                client.delete_collection(name=collection_name)
+        except Exception:
+            # If ChromaDB state was corrupted or locked on an old layout, reset cleanly.
+            for child in db_path.iterdir():
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                elif child.name != ".index_meta.json":
+                    child.unlink(missing_ok=True)
 
-    store = Chroma.from_documents(
-        documents=chunks,
-        embedding=emb,
-        collection_name=collection_name,
-        persist_directory=str(db_path),
-        collection_metadata={"hnsw:space": DISTANCE_SPACE},
-    )
-    _STORE_CACHE[collection_name] = store
+        store = Chroma.from_documents(
+            documents=chunks,
+            embedding=emb,
+            collection_name=collection_name,
+            persist_directory=str(db_path),
+            collection_metadata={"hnsw:space": DISTANCE_SPACE},
+        )
+        _STORE_CACHE[collection_name] = store
 
-    source_summary: dict[str, int] = {}
-    for ch in chunks:
-        src = ch.metadata.get("source", "unknown")
-        source_summary[src] = source_summary.get(src, 0) + 1
+        source_summary: dict[str, int] = {}
+        for ch in chunks:
+            src = ch.metadata.get("source", "unknown")
+            source_summary[src] = source_summary.get(src, 0) + 1
 
-    summary = {
-        "sources": len(docs),
-        "chunks": len(chunks),
-        "path": str(db_path),
-        "collection": collection_name,
-        "strategy": _effective_strategy(),
-        "chunk_size": rag_chunk_size(),
-        "chunk_overlap": rag_chunk_overlap(),
-        "distance_metric": DISTANCE_SPACE,
-        "embedding_model": emb_info["model"],
-        "embedding_dimension": emb_info["dimension"],
-        "source_files": source_summary,
-        "fingerprint": fingerprint,
-    }
-    _meta_path().write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
+        summary = {
+            "sources": len(docs),
+            "chunks": len(chunks),
+            "path": str(db_path),
+            "collection": collection_name,
+            "strategy": _effective_strategy(),
+            "chunk_size": rag_chunk_size(),
+            "chunk_overlap": rag_chunk_overlap(),
+            "distance_metric": DISTANCE_SPACE,
+            "embedding_model": emb_info["model"],
+            "embedding_dimension": emb_info["dimension"],
+            "source_files": source_summary,
+            "fingerprint": fingerprint,
+        }
+        _meta_path().write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
 
 
 def _needs_rebuild(db_path: Path, collection_name: str, docs: list[Document]) -> bool:
@@ -286,21 +293,22 @@ def _needs_rebuild(db_path: Path, collection_name: str, docs: list[Document]) ->
 
 def get_store() -> Chroma:
     """Return the persistent ChromaDB store, ensuring cosine similarity and fresh index state."""
-    db_path = chroma_dir()
-    collection_name = chroma_collection()
-    docs = load_source_docs()
+    with _RAG_LOCK:
+        db_path = chroma_dir()
+        collection_name = chroma_collection()
+        docs = load_source_docs()
 
-    if _needs_rebuild(db_path, collection_name, docs):
-        build_index()
+        if _needs_rebuild(db_path, collection_name, docs):
+            build_index()
 
-    if collection_name not in _STORE_CACHE:
-        _STORE_CACHE[collection_name] = Chroma(
-            collection_name=collection_name,
-            embedding_function=embeddings(),
-            persist_directory=str(db_path),
-            collection_metadata={"hnsw:space": DISTANCE_SPACE},
-        )
-    return _STORE_CACHE[collection_name]
+        if collection_name not in _STORE_CACHE:
+            _STORE_CACHE[collection_name] = Chroma(
+                collection_name=collection_name,
+                embedding_function=embeddings(),
+                persist_directory=str(db_path),
+                collection_metadata={"hnsw:space": DISTANCE_SPACE},
+            )
+        return _STORE_CACHE[collection_name]
 
 
 def retrieve(query: str, k: int = 5) -> list[dict[str, Any]]:

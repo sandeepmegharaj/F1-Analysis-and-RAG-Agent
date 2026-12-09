@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
+import threading
 import time
 import streamlit as st
 from dotenv import load_dotenv
 
-from f1_agent.agent import (
-    get_agent_tools_catalog,
-    has_llm_credentials,
-    stream_rag_agent,
-)
 from f1_agent.guardrails import (
     get_guardrail_catalog,
     sanitize_llm_output,
@@ -18,13 +15,6 @@ from f1_agent.guardrails import (
 )
 from f1_agent.intro import render_intro_splash
 from f1_agent.race_track import render_f1_race_track
-from f1_agent.rag import (
-    build_index,
-    get_rag_stats,
-    list_indexed_sources,
-    load_source_docs,
-    retrieve,
-)
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
@@ -204,8 +194,54 @@ EXAMPLE_QUESTIONS = [
 
 @st.cache_resource
 def ensure_rag_ready() -> dict:
-    """Initialize and cache the RAG knowledge index silently in the background."""
+    """Initialize and cache the RAG knowledge index."""
+    from f1_agent.rag import get_rag_stats
+
     return get_rag_stats()
+
+
+@st.cache_resource
+def start_background_rag_warmup() -> bool:
+    """Warm ChromaDB + embeddings silently in a background thread after UI paint."""
+    def _warm() -> None:
+        try:
+            from f1_agent.rag import get_store
+
+            get_store()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True, name="rag-warmup").start()
+    return True
+
+
+def count_local_dossiers() -> int:
+    if not KB.exists():
+        return 0
+    return sum(
+        1
+        for p in KB.rglob("*")
+        if p.is_file()
+        and p.suffix.lower() in {".md", ".txt"}
+        and p.relative_to(KB).as_posix().lower() != "readme.md"
+    )
+
+
+def has_llm_credentials_fast() -> bool:
+    if os.getenv("AZURE_OPENAI_KEY") and os.getenv("AZURE_OPENAI_ENDPOINT"):
+        return True
+    if os.getenv("OPENAI_API_KEY"):
+        return True
+    try:
+        az = st.secrets.get("azure_openai", {})
+        if az.get("api_key") and az.get("endpoint"):
+            return True
+        oa = st.secrets.get("openai", {})
+        if oa.get("api_key") or st.secrets.get("OPENAI_API_KEY") or st.secrets.get("AZURE_OPENAI_KEY"):
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def render_hero(kicker: str, title: str, subtitle: str, use_photo: bool = True) -> None:
@@ -298,12 +334,6 @@ def check_session_rate_limit() -> bool:
 # Intro sequence: F1 racing mark -> Apex Agent -> smooth reveal of main RAG chat surface
 render_intro_splash(token=st.session_state.intro_token)
 
-# Warm the RAG store quietly without surfacing vector DB internals in the sidebar
-try:
-    rag_stats = ensure_rag_ready()
-except Exception:
-    rag_stats = None
-
 # Clean, realistic Formula 1 left sidebar (no vector DB / technical jargon here)
 with st.sidebar:
     st.markdown(
@@ -327,9 +357,9 @@ with st.sidebar:
     persona_key = "radio" if engineer_mode == "Team Radio" else "pro"
 
     st.space("small")
-    docs = load_source_docs()
+    dossier_count = count_local_dossiers()
     st.markdown(
-        f'<span class="status-pill"><i class="dot"></i>{len(docs)} F1 dossiers ready</span>',
+        f'<span class="status-pill"><i class="dot"></i>{dossier_count} F1 dossiers ready</span>',
         unsafe_allow_html=True,
     )
     st.caption("Grounded exclusively in official F1 2024 season, circuits, and historical records.")
@@ -356,7 +386,7 @@ if section == "RAG Agent":
             st.session_state.pending_prompt = str(track_event["prompt"])
             st.rerun()
 
-    if not has_llm_credentials():
+    if not has_llm_credentials_fast():
         st.warning(
             "Add Azure OpenAI or OpenAI credentials in `.env` or `.streamlit/secrets.toml` to start asking questions.",
             icon=":material/key:",
@@ -383,6 +413,9 @@ if section == "RAG Agent":
     )
     active_prompt = typed_prompt or st.session_state.pop("pending_prompt", None)
 
+    # Start warming ChromaDB + embeddings in the background AFTER landing UI is painted
+    start_background_rag_warmup()
+
     if active_prompt:
         if not check_session_rate_limit():
             st.warning(
@@ -401,6 +434,8 @@ if section == "RAG Agent":
                     type="compact",
                 ) as status:
                     try:
+                        from f1_agent.agent import stream_rag_agent
+
                         token_stream, meta = stream_rag_agent(
                             active_prompt,
                             chat_history=history_snapshot,
@@ -459,12 +494,20 @@ if section == "RAG Agent":
             st.rerun()
 
 elif section == "Architecture & Modes":
+    from f1_agent.agent import get_agent_tools_catalog
+    from f1_agent.rag import build_index, list_indexed_sources, retrieve
+
     render_hero(
         "INTERVIEWER & TECHNICAL REFERENCE",
         "RAG Architecture, Vector DB & Agent Modes",
         "Full technical internals for engineering review: Markdown chunking, embeddings, ChromaDB cosine similarity, agent tool routing, and runtime diagnostics.",
         use_photo=False,
     )
+
+    try:
+        rag_stats = ensure_rag_ready()
+    except Exception:
+        rag_stats = None
 
     if rag_stats:
         c1, c2, c3, c4 = st.columns(4)
@@ -583,6 +626,8 @@ elif section == "Architecture & Modes":
             st.markdown(f"- **`{src['source']}`** — {src['chunks']} chunks · Sections: {secs}")
 
 elif section == "Knowledge Files":
+    from f1_agent.rag import build_index, list_indexed_sources, load_source_docs
+
     render_hero(
         "F1 KNOWLEDGE DOSSIERS",
         "Knowledge Files",
