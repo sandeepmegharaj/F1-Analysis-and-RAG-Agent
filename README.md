@@ -1,76 +1,47 @@
-# Apex F1: Data Platform & AI Knowledge Assistant
+# Apex Agent: Formula 1 RAG & Telemetry Hub
 
-Formula 1 analytical platform combining Databricks Lakehouse pipelines, Delta Lake storage, and a RAG intelligence assistant.
+Formula 1 AI assistant built on a strict, security-guarded Retrieval-Augmented Generation (RAG) architecture over curated F1 knowledge files.
 
 - Live Application: https://f1agent.streamlit.app/
 - GitHub Repository: https://github.com/sandeepmegharaj/F1-Analysis-and-RAG-Agent
 
 ---
 
----
+## Architecture
 
-## Data Engineering Architecture
-
-### Medallion Pipeline Flow
-- Bronze Layer: Raw landing from source files (circuits, races, drivers, constructors, results) with ingestion metadata and full audit lineage.
-- Silver Layer: Schema conformance, type validation, string normalization, and quarantine handling for irregular records.
-- Gold Layer: Analytics-ready dimensional star schema for high-performance querying.
-
-### Gold Star Schema Model
-- dim_drivers: Driver profiles, numbers, codes, nationalities.
-- dim_constructors: Team identities, nationalities, historical records.
-- dim_races: Circuit info, rounds, countries, dates.
-- fact_results: Granular race and sprint outcomes, finishing positions, points, lap counts, fastest laps.
-
-### Storage and Query Engines
-- Delta Lake: ACID transactions, schema enforcement, time-travel auditing, and Parquet columnar storage.
-- Databricks SQL Warehouse: Read-only enterprise query endpoint via Unity Catalog governance.
-- DuckDB Delta Scan: Embedded serverless in-memory OLAP engine querying local Delta tables.
-- Airflow Orchestration: Automated DAGs (`dags/f1_refresh_dag.py`) for schema verification and index refreshes.
-
----
-
-## AI Agent & Tool Routing
+![Formula 1 AI Data Engineering & Intelligent Q&A System](docs/images/f1_system_architecture.png)
 
 ![Recruiter-Facing Agent Architecture](docs/images/f1_agent_architecture.png)
 
-### Query Routing
-- Structured Analytics (SQL Tool): Queries Gold Delta tables via DuckDB or Databricks SQL for counts, points, and rankings.
-- Unstructured Knowledge (RAG Tool): Searches persistent ChromaDB vector store for circuits, historical facts, and sporting rules.
-- Hybrid Synthesis Tier: Blends structured SQL metrics with semantic document excerpts, returning grounded answers with citations.
+### RAG Pipeline
+1. **Knowledge Ingestion (`knowledge_base/`)**: Loads F1 Markdown and text documents (`f1_2024_season_and_regulations.md`, `f1_circuits_and_countries.md`, `f1_records_and_history.md`, `project_architecture.md`).
+2. **Markdown-Aware Chunking**: Splits documents by Markdown headers (`#`, `##`, `###`) and recursive character spans (`chunk_size=900`, `overlap=120`), preserving heading context in every chunk.
+3. **Dense Embeddings**: Generates 384-dim semantic vectors using local Chroma ONNX (`all-MiniLM-L6-v2`) or configured OpenAI / Azure OpenAI embedding deployments.
+4. **Vector Database (ChromaDB + Cosine Similarity)**: Stores vectors in persistent ChromaDB explicitly configured with `hnsw:space="cosine"`.
+5. **Streaming Grounded RAG Agent (`f1_agent/agent.py`)**: Performs fast cosine retrieval + automatic full-file expansion for exhaustive lists, and streams grounded responses via `st.write_stream` with `[filename.md]` citations.
+6. **Interactive F1 Broadcast UI (`app.py`, `f1_agent/intro.py`, `f1_agent/race_track.py`)**: Features an F1-to-Apex Agent opening intro, photorealistic night-race hero header, clickable FIA Live Circuit tracker (Yas Marina, Silverstone, Monza), and example prompt cards.
 
----
-
-## Tech Stack
-
-- Lakehouse & Storage: Databricks, Apache Spark, Delta Lake, Apache Parquet
-- Query Engines: Databricks SQL Warehouse, DuckDB
-- Governance & Orchestration: Unity Catalog, Apache Airflow
-- Vector Database: ChromaDB
-- LLM & Embeddings: Azure OpenAI / OpenAI GPT-4o, Sentence Transformers
-- Framework & App: LangChain, Streamlit, Python 3.10+
+### AI & RAG Security Guardrails (`f1_agent/guardrails.py`)
+- **Prompt-Injection & Jailbreak Filter**: Blocks instruction overrides, DAN/jailbreak phrases, system-prompt extraction, and oversized queries (`>1,000` chars).
+- **Upload & Secret Scanning**: Enforces 2 MB upload limit, strips path traversal, and rejects uploads containing API keys, private keys, script tags, or embedded injection markers.
+- **Indirect Injection Isolation**: Neutralizes instruction markers inside retrieved chunks and wraps excerpts inside read-only `<retrieved_knowledge_excerpts>` delimiters.
+- **Cosine Relevance Gate & Grounding**: Blocks off-topic hallucination below a `0.22` cosine similarity threshold and enforces inline `[filename.md]` citations.
+- **Output DLP Redaction**: Redacts credential/token patterns before rendering responses.
+- **Session Rate Limiting**: Enforces a sliding-window limit (20 requests / 60 seconds) per session.
 
 ---
 
 ## Quick Setup & Run
 
-### 1. Clone and Install
 ```bash
 git clone https://github.com/sandeepmegharaj/F1-Analysis-and-RAG-Agent.git
 cd F1-Analysis-and-RAG-Agent
 python -m venv .venv
 source .venv/bin/activate  # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-```
-
-### 2. Configure Environment
-```bash
 cp .env.example .env
-```
-Add your `OPENAI_API_KEY` (or Azure OpenAI credentials) and optional Databricks SQL credentials in `.env`.
-
-### 3. Launch Application
-```bash
 streamlit run app.py
 ```
-Application opens at `http://localhost:8501`. Missing Chroma vector indices are automatically generated on first launch.
+
+Add `AZURE_OPENAI_KEY` / `AZURE_OPENAI_ENDPOINT` (or `OPENAI_API_KEY`) to `.env` or `.streamlit/secrets.toml`.
+Missing or stale ChromaDB vector indices are automatically built with cosine similarity on first launch.

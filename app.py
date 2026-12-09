@@ -1,179 +1,626 @@
+from __future__ import annotations
+
+import base64
 from pathlib import Path
-import os, re
+import time
 import streamlit as st
-from openai import OpenAI
 from dotenv import load_dotenv
+
+from f1_agent.agent import (
+    get_agent_tools_catalog,
+    has_llm_credentials,
+    stream_rag_agent,
+)
+from f1_agent.guardrails import (
+    get_guardrail_catalog,
+    sanitize_llm_output,
+    validate_upload_content,
+)
+from f1_agent.intro import render_intro_splash
+from f1_agent.race_track import render_f1_race_track
+from f1_agent.rag import (
+    build_index,
+    get_rag_stats,
+    list_indexed_sources,
+    load_source_docs,
+    retrieve,
+)
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 KB = ROOT / "knowledge_base"
 KB.mkdir(exist_ok=True)
-st.set_page_config(page_title="Apex | F1 Data Assistant", page_icon="🏁", layout="wide", initial_sidebar_state="expanded")
-CSS = """
-<style>
-:root{--bg:#090b10;--panel:#10141d;--line:#252c39;--muted:#9aa5b5;--text:#edf1f7;--accent:#e84b59;--mint:#76e0c1}
-html,body,[data-testid="stAppViewContainer"]{background:var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-[data-testid="stHeader"]{background:transparent}[data-testid="stMainBlockContainer"]{max-width:1320px;padding:2rem 2.1rem 5rem}
-[data-testid="stSidebar"]{background:#0d1017;border-right:1px solid var(--line)}[data-testid="stSidebar"]>div{padding-top:1rem}
-.stMarkdown h1,.stMarkdown h2,.stMarkdown h3{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:-.035em;color:#f4f6fa}.stMarkdown p,.stMarkdown li{color:#c7cfdb;line-height:1.65}
-.hero{padding:1.55rem 1.7rem;border:1px solid #293141;border-radius:18px;background:radial-gradient(ellipse at 90% 0%,rgba(232,75,89,.15),transparent 38%),linear-gradient(135deg,#131923,#0e121a);margin:0 0 1.35rem}
-.eyebrow{font-size:.71rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mint);font-weight:700}.hero h1{font:700 clamp(1.8rem,4vw,2.7rem) Inter,ui-sans-serif,system-ui,sans-serif;letter-spacing:-.05em;margin:.35rem 0}.hero p{color:#aab4c3;margin:0;max-width:720px}
-.card{background:linear-gradient(145deg,#131925,#10141c);border:1px solid var(--line);border-radius:15px;padding:1.05rem 1.15rem;margin-bottom:.75rem}.card h3{font-size:1rem;margin:.1rem 0 .45rem}.card p{color:#aeb8c8;font-size:.9rem;margin:0}.tag{display:inline-block;border:1px solid #394354;color:#aebbd0;border-radius:999px;padding:.2rem .6rem;font-size:.72rem;margin:.15rem .2rem .1rem 0}.node{border:1px solid #30394a;background:#131925;border-radius:12px;padding:.85rem .9rem;margin:.25rem 0;text-align:center}.node strong{color:#f3f5f8}.arrow{text-align:center;color:#718095;font-size:1.15rem;line-height:1.2}.phase{border-left:2px solid #e84b59;padding:.15rem 0 .25rem 1rem;margin:.4rem 0 1rem}.phase b{color:#f5f6f9}.small{color:#8f9bad;font-size:.8rem}.brand{font:700 1.15rem Inter,ui-sans-serif,system-ui,sans-serif;letter-spacing:-.04em}.brand span{color:#ed5965}.status{display:inline-flex;align-items:center;gap:.45rem;border:1px solid #273342;background:#111822;padding:.35rem .65rem;border-radius:99px;color:#b8c4d4;font-size:.75rem}.dot{height:7px;width:7px;border-radius:50%;background:#70d8b6;display:inline-block}
-[data-testid="stChatMessage"]{background:#111620;border:1px solid #252d3a;border-radius:14px;padding:.65rem .9rem}[data-testid="stChatInput"]{background:#10151e;border-color:#30394a;border-radius:16px}hr{border-color:#252c39!important}
-button,[data-testid=stFileUploader],.node,.card{transition:border-color .18s ease,background-color .18s ease,transform .18s ease}
-.node:hover,.card:hover{border-color:#465267}
-[data-testid=stSidebar] label{font-weight:600}
-@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;scroll-behavior:auto!important}}
+HERO_IMAGE = ROOT / "assets" / "f1_hero.jpg"
 
-@media(max-width:700px){[data-testid="stMainBlockContainer"]{padding:1.1rem .8rem 4rem}.hero{padding:1.2rem}.card{padding:.85rem}}
+st.set_page_config(
+    page_title="Apex Agent | Formula 1 Intelligence",
+    page_icon="🏁",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+@st.cache_data
+def load_hero_data_uri(path_str: str) -> str:
+    p = Path(path_str)
+    if not p.exists():
+        return ""
+    encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+HERO_DATA_URI = load_hero_data_uri(str(HERO_IMAGE))
+HERO_BG_RULE = (
+    f"linear-gradient(90deg, rgba(8,10,15,.94) 0%, rgba(8,10,15,.82) 44%, rgba(8,10,15,.36) 100%), url('{HERO_DATA_URI}') right center / cover no-repeat"
+    if HERO_DATA_URI
+    else "radial-gradient(ellipse at 90% 0%, rgba(225,6,0,.18), transparent 45%), linear-gradient(135deg, #121722 0%, #090c12 100%)"
+)
+
+CSS = f"""
+<style>
+:root{{
+  --bg:#080a0f;
+  --panel:#10141e;
+  --line:#212838;
+  --muted:#94a3b8;
+  --text:#f1f5f9;
+  --f1red:#e10600;
+}}
+html,body,[data-testid="stAppViewContainer"]{{
+  background:var(--bg);
+  color:var(--text);
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}}
+[data-testid="stHeader"]{{background:transparent}}
+[data-testid="stMainBlockContainer"]{{max-width:1260px;padding:1.25rem 1.8rem 4.8rem}}
+[data-testid="stSidebar"]{{background:#0b0e16;border-right:1px solid var(--line)}}
+[data-testid="stSidebar"]>div{{padding-top:1.1rem}}
+.stMarkdown h1,.stMarkdown h2,.stMarkdown h3{{letter-spacing:-.03em;color:#f8fafc}}
+.stMarkdown p,.stMarkdown li{{color:#cbd5e1;line-height:1.65}}
+
+.f1-editorial-hero{{
+  position:relative;
+  min-height:152px;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  padding:1.35rem 1.65rem;
+  border:1px solid #242c3d;
+  border-left:4px solid var(--f1red);
+  border-radius:14px;
+  background:{HERO_BG_RULE};
+  margin:0 0 .9rem;
+  box-shadow:0 16px 36px rgba(0,0,0,.42);
+}}
+.f1-kicker{{
+  font-size:.69rem;
+  letter-spacing:.2em;
+  text-transform:uppercase;
+  color:#f8fafc;
+  font-weight:700;
+  opacity:.85;
+}}
+.f1-kicker span{{color:var(--f1red);margin-right:.4rem}}
+.f1-editorial-hero h1{{
+  font:800 clamp(1.65rem,3.2vw,2.35rem) Inter,ui-sans-serif,system-ui,sans-serif;
+  letter-spacing:-.04em;
+  margin:.28rem 0 .35rem;
+  color:#ffffff;
+}}
+.f1-editorial-hero p{{
+  color:#d3dce8;
+  margin:0;
+  max-width:600px;
+  font-size:.93rem;
+  line-height:1.5;
+}}
+
+.node{{
+  border:1px solid #262f42;
+  background:#101521;
+  border-radius:11px;
+  padding:.85rem .95rem;
+  margin:.25rem 0;
+  text-align:center;
+}}
+.node strong{{color:#f8fafc}}
+.arrow{{text-align:center;color:#64748b;font-size:1.1rem;line-height:1.2}}
+.small{{color:#94a3b8;font-size:.82rem}}
+.brand{{font:900 1.25rem Inter,ui-sans-serif,system-ui,sans-serif;letter-spacing:.04em;color:#f8fafc}}
+.brand span{{color:var(--f1red)}}
+.sidebar-sub{{font-size:.7rem;letter-spacing:.16em;color:#8290a6;margin-top:.15rem;text-transform:uppercase}}
+.status-pill{{
+  display:inline-flex;
+  align-items:center;
+  gap:.45rem;
+  border:1px solid #242c3d;
+  background:#111622;
+  padding:.35rem .7rem;
+  border-radius:999px;
+  color:#cbd5e1;
+  font-size:.76rem;
+}}
+.dot{{height:7px;width:7px;border-radius:50%;background:#10b981;display:inline-block}}
+
+[data-testid="stChatMessage"]{{
+  background:#0f1420;
+  border:1px solid #21293a;
+  border-radius:12px;
+  padding:.75rem 1rem;
+  box-shadow:0 4px 16px rgba(0,0,0,.22);
+}}
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]){{
+  border-left:3px solid var(--f1red);
+  background:#111623;
+}}
+[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]){{
+  border-left:3px solid #64748b;
+}}
+[data-testid="stChatInput"]{{
+  background:#0e131e;
+  border:1px solid #2d374c;
+  border-radius:14px;
+}}
+[data-testid="stChatInput"]:focus-within{{
+  border-color:var(--f1red);
+  box-shadow:0 0 0 2px rgba(225,6,0,.22);
+}}
+
+@media(max-width:700px){{
+  [data-testid="stMainBlockContainer"]{{padding:1rem .8rem 4rem}}
+  .f1-editorial-hero{{padding:1.1rem;min-height:130px}}
+}}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
-def secret(name, section=None, key=None, default=None):
-    val = os.getenv(name)
-    if val: return val
-    try:
-        if section and section in st.secrets:
-            sec = st.secrets[section]
-            if key and key in sec: return sec[key]
-            if key and key.lower() in sec: return sec[key.lower()]
-            if name.lower() in sec: return sec[name.lower()]
-            if name in sec: return sec[name]
-        if name in st.secrets: return st.secrets[name]
-        if name.lower() in st.secrets: return st.secrets[name.lower()]
-    except Exception: pass
-    return default
+EXAMPLE_QUESTIONS = [
+    {
+        "category": "2024 Teams & Drivers",
+        "question": "Who are all the teams, drivers, and powertrains in the 2024 F1 season?",
+    },
+    {
+        "category": "Points & Regulations",
+        "question": "How do Grand Prix points, Fastest Lap bonus, and Sprint Race points work?",
+    },
+    {
+        "category": "2024 Calendar",
+        "question": "Which 21 countries and circuits host the 2024 Formula 1 Grand Prix races?",
+    },
+    {
+        "category": "Circuit Classification",
+        "question": "Which F1 tracks are permanent classic circuits versus street and hybrid circuits?",
+    },
+    {
+        "category": "All-Time Records",
+        "question": "Who holds the all-time F1 records for career points, wins, poles, and championships?",
+    },
+    {
+        "category": "Constructors' Titles",
+        "question": "Which Formula 1 constructors have won the most World Constructors' Championships?",
+    },
+]
 
-def get_docs():
-    docs=[]
-    for p in sorted(KB.rglob('*')):
-        if p.is_file() and p.suffix.lower() in {'.md','.txt'}:
-            try: docs.append((p.relative_to(KB).as_posix(),p.read_text(encoding='utf-8',errors='ignore')))
-            except OSError: pass
-    return docs
 
-def retrieve(question, docs=None, k=4):
-    from f1_agent.rag import retrieve as semantic_retrieve
-    try: return [(x['source'],x['text']) for x in semantic_retrieve(question,k)]
-    except Exception as e:
-        # Keep explicit error visible: no silent downgrade to keyword search.
-        raise RuntimeError(str(e)) from e
+@st.cache_resource
+def ensure_rag_ready() -> dict:
+    """Initialize and cache the RAG knowledge index silently in the background."""
+    return get_rag_stats()
 
-def ask(question,docs=None):
-    azure_key = secret('AZURE_OPENAI_KEY', 'azure_openai')
-    azure_endpoint = secret('AZURE_OPENAI_ENDPOINT', 'azure_openai')
-    openai_key = secret('OPENAI_API_KEY', 'openai')
-    if not azure_key and not openai_key:
-        return '**Setup needed:** add Azure OpenAI or OpenAI credentials to private environment or Streamlit secrets.'
-    try: hits=retrieve(question,docs)
-    except Exception as e: return '**RAG setup issue:** '+str(e)
-    context='\n\n'.join('SOURCE: '+n+'\n'+text[:5000] for n,text in hits) if hits else ''
-    if azure_key and azure_endpoint:
-        from openai import AzureOpenAI
-        client = AzureOpenAI(
-            api_key=azure_key,
-            azure_endpoint=azure_endpoint,
-            api_version=secret('AZURE_OPENAI_API_VERSION', 'azure_openai', default='2024-02-15-preview')
+
+def render_hero(kicker: str, title: str, subtitle: str, use_photo: bool = True) -> None:
+    if use_photo:
+        st.markdown(
+            f'<section class="f1-editorial-hero"><div class="f1-kicker"><span>●</span>{kicker}</div><h1>{title}</h1><p>{subtitle}</p></section>',
+            unsafe_allow_html=True,
         )
-        model = secret('AZURE_OPENAI_DEPLOYMENT', 'azure_openai', default='gpt-4o')
     else:
-        from openai import OpenAI
-        client = OpenAI(api_key=openai_key)
-        model = secret('OPENAI_CHAT_MODEL', 'openai', default='gpt-4o')
-    system_prompt = (
-        'You are Apex, an expert Formula 1 and data intelligence assistant. '
-        'When relevant knowledge excerpts are provided below, synthesize them directly and cite their filenames in square brackets like [filename.md]. '
-        'For general Formula 1 questions, driver stats, rules, circuits, countries, or historical records, provide an accurate, high-quality response.'
-    )
-    user_prompt = f"Question: {question}" + (f"\n\nRetrieved excerpts:\n{context}" if context else "")
-    resp=client.chat.completions.create(model=model,temperature=.2,messages=[
-      {'role':'system','content':system_prompt},
-      {'role':'user','content':user_prompt}])
-    return resp.choices[0].message.content or 'No answer returned.'
+        st.markdown(
+            f'<section class="f1-editorial-hero" style="background:linear-gradient(135deg,#121824,#0a0d14);min-height:118px;"><div class="f1-kicker"><span>●</span>{kicker}</div><h1>{title}</h1><p>{subtitle}</p></section>',
+            unsafe_allow_html=True,
+        )
 
-def hero(kicker,title,subtitle):
-    st.markdown('<section class="hero"><div class="eyebrow">'+kicker+'</div><h1>'+title+'</h1><p>'+subtitle+'</p></section>',unsafe_allow_html=True)
 
+def render_retrieval_details(sources: list[dict], tool_calls: list[dict]) -> None:
+    if not sources and not tool_calls:
+        return
+    if tool_calls:
+        tools_used = ", ".join(f"`{t['tool']}`" for t in tool_calls)
+        st.caption(f"Agent retrieval tools: {tools_used}")
+    for idx, hit in enumerate(sources, start=1):
+        sim = hit.get("cosine_similarity")
+        sim_label = f"cosine similarity `{sim:.3f}`" if isinstance(sim, (int, float)) else "full-file chunk"
+        sec = hit.get("section") or hit.get("title") or "Document body"
+        st.markdown(f"**{idx}. `{hit.get('source', 'unknown')}`** · {sec} · {sim_label}")
+        snippet = (hit.get("text") or "").strip()
+        st.caption(snippet[:320] + ("…" if len(snippet) > 320 else ""))
+
+
+def render_example_questions(compact: bool = False) -> None:
+    if not compact:
+        with st.container(border=True):
+            st.subheader("Ask about Formula 1", icon=":material/forum:")
+            st.caption("Select an example prompt below, click a driver on the live circuit above, or enter your own question.")
+            cols = st.columns(2)
+            for idx, item in enumerate(EXAMPLE_QUESTIONS):
+                with cols[idx % 2]:
+                    if st.button(
+                        item["question"],
+                        key=f"example_q_{idx}",
+                        icon=":material/arrow_forward:",
+                        width="stretch",
+                        help=item["category"],
+                    ):
+                        st.session_state.pending_prompt = item["question"]
+                        st.rerun()
+    else:
+        with st.expander("Example Formula 1 questions", icon=":material/lightbulb:"):
+            cols = st.columns(2)
+            for idx, item in enumerate(EXAMPLE_QUESTIONS):
+                with cols[idx % 2]:
+                    if st.button(
+                        item["question"],
+                        key=f"compact_example_q_{idx}",
+                        icon=":material/arrow_forward:",
+                        width="stretch",
+                    ):
+                        st.session_state.pending_prompt = item["question"]
+                        st.rerun()
+
+
+st.session_state.setdefault("messages", [])
+st.session_state.setdefault("intro_token", "initial_v1")
+st.session_state.setdefault(
+    "track_telemetry",
+    {
+        "radio_message": "Live circuit telemetry synced. Click any driver on the timing tower or track to ask Apex Agent.",
+        "pulse_burst": None,
+    },
+)
+st.session_state.setdefault("last_track_trigger_id", None)
+st.session_state.setdefault("request_timestamps", [])
+
+RATE_LIMIT_MAX = 20
+RATE_LIMIT_WINDOW_SEC = 60.0
+
+
+def check_session_rate_limit() -> bool:
+    """Allow up to RATE_LIMIT_MAX queries per sliding 60-second window per session."""
+    now = time.monotonic()
+    recent = [t for t in st.session_state.request_timestamps if (now - t) < RATE_LIMIT_WINDOW_SEC]
+    if len(recent) >= RATE_LIMIT_MAX:
+        st.session_state.request_timestamps = recent
+        return False
+    recent.append(now)
+    st.session_state.request_timestamps = recent
+    return True
+
+# Intro sequence: F1 racing mark -> Apex Agent -> smooth reveal of main RAG chat surface
+render_intro_splash(token=st.session_state.intro_token)
+
+# Warm the RAG store quietly without surfacing vector DB internals in the sidebar
+try:
+    rag_stats = ensure_rag_ready()
+except Exception:
+    rag_stats = None
+
+# Clean, realistic Formula 1 left sidebar (no vector DB / technical jargon here)
 with st.sidebar:
-    st.markdown('<div class="brand">APEX<span> / F1</span></div><div class="small">DATA INTELLIGENCE</div>',unsafe_allow_html=True)
-    st.markdown('---')
-    section=st.radio('WORKSPACE',['RAG Agent','Architecture and Phase 1','Knowledge files'],label_visibility='collapsed')
-    st.markdown('---')
-    docs=get_docs()
-    st.markdown('<span class="status"><i class="dot"></i>'+str(len(docs))+' knowledge files indexed</span>',unsafe_allow_html=True)
-    st.caption('Dark, focused F1 data assistant')
-    if st.button('Build / refresh semantic index', use_container_width=True):
-        try:
-            from f1_agent.rag import build_index
-            with st.spinner('Embedding knowledge files and updating Chroma…'): result=build_index()
-            st.success(f"Indexed {result['sources']} files into {result['chunks']} chunks ({result['strategy']}).")
-        except Exception as e: st.error(str(e))
+    st.markdown(
+        '<div class="brand">APEX <span>AGENT</span></div><div class="sidebar-sub">FORMULA 1 INTELLIGENCE</div>',
+        unsafe_allow_html=True,
+    )
+    st.space("small")
+    section = st.radio(
+        "Navigation",
+        ["RAG Agent", "Architecture & Modes", "Knowledge Files"],
+        label_visibility="collapsed",
+    )
+    st.space("small")
 
-if section=='RAG Agent':
-    with st.expander('Gold data • read-only SQL tool'):
-        st.caption('DuckDB reads configured local Delta folders by default. Databricks SQL Warehouse is optional; only configure confirmed table mappings and private credentials.')
-        if st.button('Inspect configured Gold schemas'):
+    engineer_mode = st.segmented_control(
+        "Response style",
+        options=["Pit Wall Pro", "Team Radio"],
+        default="Pit Wall Pro",
+        help="Switch between crisp editorial analysis and authentic F1 race-engineer radio delivery.",
+    )
+    persona_key = "radio" if engineer_mode == "Team Radio" else "pro"
+
+    st.space("small")
+    docs = load_source_docs()
+    st.markdown(
+        f'<span class="status-pill"><i class="dot"></i>{len(docs)} F1 dossiers ready</span>',
+        unsafe_allow_html=True,
+    )
+    st.caption("Grounded exclusively in official F1 2024 season, circuits, and historical records.")
+
+if section == "RAG Agent":
+    render_hero(
+        "APEX AGENT · FORMULA 1 INTELLIGENCE",
+        "Official F1 Knowledge & Telemetry Hub",
+        "Ask anything covered in the Formula 1 knowledge dossiers — 2024 teams and drivers, Grand Prix circuits, regulations, and championship records.",
+        use_photo=True,
+    )
+
+    telemetry = st.session_state.track_telemetry
+    track_res = render_f1_race_track(
+        key="f1_live_track",
+        radio_message=telemetry.get("radio_message"),
+        pulse_burst=telemetry.get("pulse_burst"),
+    )
+
+    track_event = getattr(track_res, "ask_question", None)
+    if isinstance(track_event, dict) and track_event.get("id") and track_event.get("prompt"):
+        if track_event["id"] != st.session_state.get("last_track_trigger_id"):
+            st.session_state.last_track_trigger_id = track_event["id"]
+            st.session_state.pending_prompt = str(track_event["prompt"])
+            st.rerun()
+
+    if not has_llm_credentials():
+        st.warning(
+            "Add Azure OpenAI or OpenAI credentials in `.env` or `.streamlit/secrets.toml` to start asking questions.",
+            icon=":material/key:",
+        )
+
+    has_history = bool(st.session_state.messages)
+    has_pending = bool(st.session_state.get("pending_prompt"))
+    if not has_history and not has_pending:
+        render_example_questions(compact=False)
+    else:
+        render_example_questions(compact=True)
+
+    for msg in st.session_state.messages:
+        avatar = ":material/sports_motorsports:" if msg["role"] == "user" else ":material/precision_manufacturing:"
+        with st.chat_message(msg["role"], avatar=avatar):
+            st.markdown(msg["content"])
+            if msg["role"] == "assistant" and (msg.get("sources") or msg.get("tool_calls")):
+                with st.expander("Cited sources", icon=":material/article:"):
+                    render_retrieval_details(msg.get("sources", []), msg.get("tool_calls", []))
+
+    typed_prompt = st.chat_input(
+        "Ask Apex Agent about 2024 teams, circuits, scoring rules, or F1 records…",
+        submit_mode="disable",
+    )
+    active_prompt = typed_prompt or st.session_state.pop("pending_prompt", None)
+
+    if active_prompt:
+        if not check_session_rate_limit():
+            st.warning(
+                "Rate-limit guardrail active: please wait a few seconds before sending more questions (max 20 requests/min).",
+                icon=":material/shield:",
+            )
+        else:
+            history_snapshot = list(st.session_state.messages)
+            st.session_state.messages.append({"role": "user", "content": active_prompt})
+            with st.chat_message("user", avatar=":material/sports_motorsports:"):
+                st.markdown(active_prompt)
+
+            with st.chat_message("assistant", avatar=":material/precision_manufacturing:"):
+                with st.status(
+                    ":shimmer[Searching F1 knowledge base…]",
+                    type="compact",
+                ) as status:
+                    try:
+                        token_stream, meta = stream_rag_agent(
+                            active_prompt,
+                            chat_history=history_snapshot,
+                            persona=persona_key,
+                        )
+                        sources = meta.get("sources", [])
+                        tool_calls = meta.get("tool_calls", [])
+                        guardrail_tag = meta.get("guardrail", "passed")
+                        render_retrieval_details(sources, tool_calls)
+                        if guardrail_tag == "prompt_injection_blocked":
+                            label = "Blocked by AI security guardrail"
+                        elif guardrail_tag == "low_cosine_similarity_gate":
+                            label = "Outside knowledge base threshold"
+                        elif sources:
+                            label = f"Grounded in {len(sources)} knowledge excerpts"
+                        else:
+                            label = "Ready"
+                        status.update(label=label, state="complete")
+                        stream_ok = True
+                    except Exception as exc:
+                        sources = []
+                        tool_calls = []
+                        token_stream = iter([f"Request failed: `{type(exc).__name__}` — {exc}"])
+                        status.update(label="Request failed", state="error")
+                        stream_ok = False
+
+                raw_answer = st.write_stream(token_stream)
+                answer = sanitize_llm_output(str(raw_answer or "No answer returned."))
+                if stream_ok and (sources or tool_calls):
+                    with st.expander("Cited sources", icon=":material/article:"):
+                        render_retrieval_details(sources, tool_calls)
+
+            cited_files = sorted({s.get("source", "") for s in sources if s.get("source")})
+            source_str = ", ".join(cited_files) if cited_files else "F1 knowledge base"
+            st.session_state.track_telemetry = {
+                "radio_message": f"Apex Agent response grounded in {source_str}",
+                "pulse_burst": f"burst-{time.time_ns()}",
+            }
+
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": answer,
+                    "sources": sources,
+                    "tool_calls": tool_calls,
+                }
+            )
+
+    if st.session_state.messages:
+        if st.button("Clear conversation", icon=":material/delete_sweep:"):
+            st.session_state.messages = []
+            st.session_state.track_telemetry = {
+                "radio_message": "Live circuit telemetry synced. Click any driver on the timing tower or track to ask Apex Agent.",
+                "pulse_burst": None,
+            }
+            st.rerun()
+
+elif section == "Architecture & Modes":
+    render_hero(
+        "INTERVIEWER & TECHNICAL REFERENCE",
+        "RAG Architecture, Vector DB & Agent Modes",
+        "Full technical internals for engineering review: Markdown chunking, embeddings, ChromaDB cosine similarity, agent tool routing, and runtime diagnostics.",
+        use_photo=False,
+    )
+
+    if rag_stats:
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Knowledge files", rag_stats["sources"])
+        c2.metric("Vector chunks", rag_stats["chunks"])
+        c3.metric("Similarity metric", rag_stats["distance_metric"].capitalize())
+        c4.metric("Embedding dimension", rag_stats["embedding_dimension"])
+        st.caption(
+            f"Collection: `{rag_stats['collection']}` · Embedding model: `{rag_stats['embedding_model']}` · "
+            f"Chunking: `{rag_stats['strategy']}` (`chunk_size={rag_stats['chunk_size']}`, `overlap={rag_stats['chunk_overlap']}`)"
+        )
+
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if st.button("Rebuild / refresh ChromaDB vector index", icon=":material/refresh:", width="stretch"):
             try:
-                from f1_agent.sql_tools import discover_schema
-                st.code(discover_schema())
-            except Exception as e: st.error(str(e))
-        sqlq=st.text_area('SQL (SELECT only)',placeholder='SELECT * FROM fact_results LIMIT 10',height=90)
-        if st.button('Run read-only query'):
-            try:
-                from f1_agent.sql_tools import query_gold
-                result=query_gold(sqlq); st.caption(result['backend'])
-                st.dataframe(result['rows'],column_config=None,use_container_width=True) if not result['columns'] else st.dataframe(__import__('pandas').DataFrame(result['rows'],columns=result['columns']),use_container_width=True)
-            except Exception as e: st.error(str(e))
-    hero('FORMULA 1 • KNOWLEDGE ASSISTANT','Ask the data. Explore the race.','A focused RAG experience for questions grounded in your F1 knowledge files. Answers cite the files they use.')
-    st.markdown('<span class="tag">RAG assistant</span><span class="tag">Source-grounded</span><span class="tag">F1 2024</span>',unsafe_allow_html=True)
-    if 'messages' not in st.session_state: st.session_state.messages=[]
-    if not st.session_state.messages: st.markdown('<div class="card"><h3>Start with a question</h3><p>Try: Explain the Gold layer, or What is the role of the RAG knowledge base? The agent uses retrieved knowledge files.</p></div>',unsafe_allow_html=True)
-    for m in st.session_state.messages:
-        with st.chat_message(m['role']): st.markdown(m['content'])
-    prompt=st.chat_input('Ask about F1 data, the agent, or the architecture…')
-    if prompt:
-        st.session_state.messages.append({'role':'user','content':prompt})
-        with st.chat_message('user'): st.markdown(prompt)
-        with st.chat_message('assistant'):
-            with st.spinner('Searching your knowledge files…'):
-                try: answer=ask(prompt,get_docs())
-                except Exception as e: answer='Request failed: '+type(e).__name__+'. Check your API key, model name, and network connection.'
-            st.markdown(answer)
-        st.session_state.messages.append({'role':'assistant','content':answer})
-    if st.button('Clear conversation'): st.session_state.messages=[]; st.rerun()
-elif section=='Architecture and Phase 1':
-    hero('SYSTEM OVERVIEW','Architecture and Phase 1','Complete data engineering and recruiter-facing AI application architecture.')
-    st.markdown('### End-to-end system architecture')
-    from pathlib import Path
-    img1 = Path('docs/images/f1_system_architecture.png')
-    if img1.exists():
-        st.image(str(img1), caption='Formula 1 AI Data Engineering & Intelligent Q&A System', use_container_width=True)
-    img2 = Path('docs/images/f1_agent_architecture.png')
-    if img2.exists():
-        st.markdown('### Recruiter-facing agent architecture')
-        st.image(str(img2), caption='Recruiter-Facing Agent Architecture & Tool Routing', use_container_width=True)
-    st.markdown('### Workflow breakdown')
-    flow=[('1 · User question','A recruiter asks a structured, knowledge-based, or hybrid question.'),('2 · Intent and tool routing','The agent chooses analytical data (SQL), reference knowledge (RAG), or both.'),('3 · Tool execution','SQL queries Gold analytical tables; RAG retrieves relevant F1 knowledge documents.'),('4 · LLM synthesis','The language model combines tool results and explains the answer with evidence.'),('5 · Answer','The UI presents a concise response and source references in chat.')]
-    for title,desc in flow: st.markdown('<div class="node"><strong>'+title+'</strong><br><span class="small">'+desc+'</span></div><div class="arrow">↓</div>',unsafe_allow_html=True)
-    st.markdown('### Phase 1 · Databricks Medallion data engineering')
-    st.caption('These describe the project architecture; this starter is not connected to your Databricks workspace.')
-    phases=[('Raw Excel files','2024 circuits, races, drivers, constructors, results, and sprint results. Preserve an unchanged source copy and record its origin.'),('Bronze · raw landing','Load source sheets into Delta tables with ingestion metadata. Preserve source values and make reruns traceable.'),('Silver · clean and conformed','Standardize names and types, trim strings, handle blanks and invalid values, check duplicates and key integrity, and quarantine records for review.'),('Gold · analytics-ready','Publish dimensions such as dim_races, dim_drivers, dim_constructors and fact_results. Distinguish race and sprint sessions with session_type.'),('Serve the AI application','Expose Gold data to a SQL tool for numeric questions. Keep narrative knowledge documents in the separate RAG pipeline.')]
-    for title,desc in phases: st.markdown('<div class="phase"><b>'+title+'</b><br><span class="small">'+desc+'</span></div>',unsafe_allow_html=True)
-    with st.expander('How the answer paths differ'):
-        st.markdown('**SQL:** counts, rankings, comparisons, and numeric questions. The agent should validate a query against the available Gold schema.\n\n**RAG:** explanations grounded in prose notes (circuit, driver, or project documentation).\n\n**Hybrid:** combine measured results from SQL with contextual explanation from RAG.')
-    with st.expander('Databricks concepts for an interview'):
-        st.markdown('- **Workspace:** collaborative environment for notebooks, jobs, and data tools.\n- **Unity Catalog:** governance for discovering and controlling access to catalogs, schemas, tables, and volumes.\n- **Catalog → schema → table:** common three-part namespace, for example catalog.schema.table; use names actually present in your workspace.\n- **Delta Lake:** table format with transaction-log capabilities for reliable writes and schema controls.\n- **Medallion architecture:** Bronze preserves source, Silver improves quality, Gold is shaped for analytics. It is a design pattern, not an automatic Databricks feature.')
-elif section=='Knowledge files':
-    hero('RAG SOURCES','Knowledge files','Browse local reference files used by retrieval. Add Markdown or text documents; they stay on your machine.')
-    uploaded=st.file_uploader('Add reference notes',type=['md','txt'],accept_multiple_files=True)
+                with st.spinner("Re-chunking, embedding, and rebuilding ChromaDB (cosine)…"):
+                    result = build_index()
+                ensure_rag_ready.clear()
+                st.success(
+                    f"Indexed {result['sources']} files into {result['chunks']} chunks using `{result['distance_metric']}` similarity."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    with col_b:
+        if st.button("Replay F1 → Apex Agent intro", icon=":material/replay:", width="stretch"):
+            st.session_state.intro_token = f"replay_{time.time_ns()}"
+            st.rerun()
+
+    st.subheader("System & agent architecture diagrams", icon=":material/schema:")
+    img_sys = ROOT / "docs" / "images" / "f1_system_architecture.png"
+    img_agent = ROOT / "docs" / "images" / "f1_agent_architecture.png"
+    if img_sys.exists():
+        st.image(
+            str(img_sys),
+            caption="Formula 1 AI Data Engineering & Intelligent Q&A System (Note: live app runs strictly as the RAG pipeline without Gold SQL execution).",
+            alt="System architecture diagram illustrating Databricks data engineering and the RAG Q&A assistant",
+            width="stretch",
+        )
+    if img_agent.exists():
+        st.image(
+            str(img_agent),
+            caption="Apex Agent Architecture, Knowledge Retrieval & Grounded Synthesis",
+            alt="Agent architecture diagram showing user query flow, ChromaDB retrieval, and LLM synthesis",
+            width="stretch",
+        )
+
+    st.subheader("End-to-end RAG pipeline", icon=":material/account_tree:")
+    flow = [
+        ("1 · Knowledge ingestion", "Loads curated F1 Markdown and text files from knowledge_base/."),
+        (
+            "2 · Markdown-aware chunking",
+            "Splits via MarkdownHeaderTextSplitter (#, ##, ###) then RecursiveCharacterTextSplitter with overlap, preserving heading breadcrumbs in every chunk.",
+        ),
+        (
+            "3 · Dense vector embeddings",
+            "Encodes chunks and queries into 384d semantic vectors using Local Chroma ONNX (all-MiniLM-L6-v2), or Azure OpenAI / OpenAI embeddings when configured.",
+        ),
+        (
+            "4 · ChromaDB cosine vector database",
+            "Persists vectors in ChromaDB explicitly configured with hnsw:space='cosine' and auto-verifies collection metadata and content fingerprints.",
+        ),
+        (
+            "5 · Guarded streaming RAG agent",
+            "Runs input prompt-injection guardrails, cosine retrieval + auto full-file expansion in ~10ms, XML context isolation, token streaming via AzureChatOpenAI/ChatOpenAI, and output DLP redaction.",
+        ),
+    ]
+    for idx, (title, desc) in enumerate(flow):
+        st.markdown(f'<div class="node"><strong>{title}</strong><br><span class="small">{desc}</span></div>', unsafe_allow_html=True)
+        if idx < len(flow) - 1:
+            st.markdown('<div class="arrow">↓</div>', unsafe_allow_html=True)
+
+    st.subheader("Apex Agent internals & response modes", icon=":material/tune:")
+    with st.container(border=True):
+        st.markdown(
+            "- **Fast Streaming Synthesis:** Pre-retrieves ChromaDB cosine chunks upfront and streams tokens via `st.write_stream` for sub-second time-to-first-token.\n"
+            "- **Exhaustive Coverage Expansion:** Detects list/all queries (`all`, `every`, `21 countries`, `10 teams`) or dominant single-file matches and pulls all ordered chunks from that file in ChromaDB so items are never truncated.\n"
+            "- **Pit Wall Pro vs. Team Radio:** Switches response tone between concise editorial analysis and authentic F1 race-engineer radio delivery while enforcing identical source-only grounding.\n"
+            "- **Conversation Memory Window:** Retains the last 4 turns in context and augments short follow-up questions with the prior user turn during vector retrieval."
+        )
+        for t in get_agent_tools_catalog():
+            st.markdown(f"- **`{t['name']}`** — {t['purpose']}")
+
+    st.subheader("AI & RAG security guardrails", icon=":material/security:")
+    st.caption("Six defense-in-depth controls implemented in `f1_agent/guardrails.py`, `f1_agent/agent.py`, and `app.py`:")
+    g_cols = st.columns(2)
+    for idx, g in enumerate(get_guardrail_catalog()):
+        with g_cols[idx % 2]:
+            with st.container(border=True):
+                st.markdown(f"**{g['layer']}** · `{g['scope']}`")
+                st.caption(g["control"])
+
+    st.subheader("Cosine similarity retrieval inspector", icon=":material/search:")
+    with st.form("similarity_tester"):
+        test_query = st.text_input(
+            "Vector search query",
+            placeholder="e.g. Which teams use Ferrari powertrains in 2024?",
+        )
+        top_k = st.slider("Top-K chunks", min_value=1, max_value=10, value=4)
+        submitted = st.form_submit_button("Run cosine similarity search", icon=":material/manage_search:")
+
+    if submitted and test_query.strip():
+        hits = retrieve(test_query.strip(), k=top_k)
+        for rank, hit in enumerate(hits, start=1):
+            with st.container(border=True):
+                st.markdown(
+                    f"**#{rank} · `{hit['source']}`** · {hit.get('section') or hit.get('title') or 'Body'} "
+                    f"— cosine similarity: **`{hit['cosine_similarity']:.4f}`** (distance `{hit['cosine_distance']:.4f}`)"
+                )
+                st.caption(hit["text"])
+
+    with st.expander("Indexed collections & chunk breakdown", icon=":material/inventory_2:"):
+        for src in list_indexed_sources():
+            secs = ", ".join(src["sections"]) if src["sections"] else "General"
+            st.markdown(f"- **`{src['source']}`** — {src['chunks']} chunks · Sections: {secs}")
+
+elif section == "Knowledge Files":
+    render_hero(
+        "F1 KNOWLEDGE DOSSIERS",
+        "Knowledge Files",
+        "Browse the curated Formula 1 source files powering Apex Agent, or upload additional Markdown/text notes to update the knowledge base.",
+        use_photo=False,
+    )
+    uploaded = st.file_uploader(
+        "Upload F1 reference notes (.md or .txt)",
+        type=["md", "txt"],
+        accept_multiple_files=True,
+    )
     if uploaded:
-        for f in uploaded: (KB/Path(f.name).name).write_bytes(f.getvalue())
-        st.success('Saved '+str(len(uploaded))+' file(s) in knowledge_base/.'); st.rerun()
-    docs=get_docs()
-    if not docs: st.info('No knowledge documents yet. Add .md or .txt files to knowledge_base/ or upload them above.')
-    for name,text in docs:
-        with st.expander('⌁  '+name+'  ·  '+format(len(text),',')+' characters'):
-            st.code(text[:6000]+('\n… preview truncated' if len(text)>6000 else ''),language='markdown')
-    st.markdown('---')
-    st.caption('This starter uses lightweight keyword retrieval for speed. Replace retrieve() with your production vector-store retriever (for example Chroma) when connecting your existing RAG pipeline.')
+        saved_count = 0
+        for f in uploaded:
+            safe_name = Path(f.name).name
+            check = validate_upload_content(safe_name, f.getvalue())
+            if not check.allowed:
+                st.error(check.reason, icon=":material/security:")
+                continue
+            (KB / safe_name).write_text(check.cleaned_text, encoding="utf-8")
+            saved_count += 1
+        if saved_count:
+            with st.spinner("Updating knowledge index…"):
+                build_index()
+            ensure_rag_ready.clear()
+            st.success(f"Validated and indexed {saved_count} file(s).")
+            st.rerun()
+
+    indexed_map = {item["source"]: item for item in list_indexed_sources()}
+    docs = load_source_docs()
+    if not docs:
+        st.info("No knowledge documents found. Add .md or .txt files to `knowledge_base/` or upload them above.")
+    for doc in docs:
+        name = doc.metadata["source"]
+        text = doc.page_content
+        chunk_count = indexed_map.get(name, {}).get("chunks", 0)
+        with st.expander(f"{name} · {len(text):,} characters · {chunk_count} indexed chunks", icon=":material/description:"):
+            st.code(
+                text[:6000] + ("\n… preview truncated" if len(text) > 6000 else ""),
+                language="markdown",
+            )
