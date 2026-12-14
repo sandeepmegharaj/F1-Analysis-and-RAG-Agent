@@ -25,10 +25,57 @@ from .config import (
     secret,
 )
 
+from .hybrid import BM25Index, hybrid_fuse_and_rerank
+
 KB = ROOT / "knowledge_base"
 DISTANCE_SPACE = "cosine"
 _STORE_CACHE: dict[str, Chroma] = {}
+_FINGERPRINT_CACHE: dict[str, str] = {}
+_RETRIEVE_CACHE: dict[tuple[str, int], list[dict[str, Any]]] = {}
+_SOURCE_CHUNKS_CACHE: dict[str, list[dict[str, Any]]] = {}
+_INDEXED_SOURCES_CACHE: list[dict[str, Any]] | None = None
+_BM25_CACHE: BM25Index | None = None
 _RAG_LOCK = threading.RLock()
+
+
+def clear_rag_caches() -> None:
+    """Clear in-memory vector store, BM25, embedding, retrieval, and fingerprint caches."""
+    global _INDEXED_SOURCES_CACHE, _BM25_CACHE
+    with _RAG_LOCK:
+        _STORE_CACHE.clear()
+        _FINGERPRINT_CACHE.clear()
+        _RETRIEVE_CACHE.clear()
+        _SOURCE_CHUNKS_CACHE.clear()
+        _INDEXED_SOURCES_CACHE = None
+        _BM25_CACHE = None
+        _cached_embed_query.cache_clear()
+
+
+def _get_bm25_index() -> BM25Index:
+    """Build or return the cached pure-Python BM25 index over all ChromaDB chunks."""
+    global _BM25_CACHE
+    if _BM25_CACHE is not None:
+        return _BM25_CACHE
+    with _RAG_LOCK:
+        if _BM25_CACHE is not None:
+            return _BM25_CACHE
+        store = get_store()
+        data = store._collection.get(include=["documents", "metadatas"])
+        records: list[dict[str, Any]] = []
+        for text, meta in zip(data.get("documents") or [], data.get("metadatas") or []):
+            m = meta or {}
+            records.append(
+                {
+                    "text": text,
+                    "source": m.get("source", "unknown"),
+                    "title": m.get("title", ""),
+                    "section": m.get("section", ""),
+                    "subsection": m.get("subsection", ""),
+                    "chunk_index": int(m.get("chunk_index", 0)),
+                }
+            )
+        _BM25_CACHE = BM25Index(records)
+        return _BM25_CACHE
 
 
 class LocalChromaEmbeddings(Embeddings):
@@ -51,6 +98,21 @@ class LocalChromaEmbeddings(Embeddings):
     def embed_query(self, text: str) -> list[float]:
         res = self._get_fn()([text])
         return [float(v) for v in res[0]]
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_embed_query(normalized_text: str) -> tuple[float, ...]:
+    """Cache query embedding vectors to avoid redundant ONNX/API inference."""
+    return tuple(embeddings().embed_query(normalized_text))
+
+
+def get_cached_fingerprint() -> str:
+    """Return the active index fingerprint without re-reading disk on every query."""
+    col_name = chroma_collection()
+    if col_name not in _FINGERPRINT_CACHE:
+        saved = _read_meta()
+        _FINGERPRINT_CACHE[col_name] = str(saved.get("fingerprint", "default"))
+    return _FINGERPRINT_CACHE[col_name]
 
 
 @functools.lru_cache(maxsize=1)
@@ -223,6 +285,13 @@ def build_index() -> dict[str, Any]:
         fingerprint = _compute_fingerprint(docs)
 
         _STORE_CACHE.clear()
+        _RETRIEVE_CACHE.clear()
+        _SOURCE_CHUNKS_CACHE.clear()
+        _FINGERPRINT_CACHE.clear()
+        global _INDEXED_SOURCES_CACHE, _BM25_CACHE
+        _INDEXED_SOURCES_CACHE = None
+        _BM25_CACHE = None
+        _cached_embed_query.cache_clear()
         db_path.mkdir(parents=True, exist_ok=True)
 
         # Delete existing collection (and rebuild cleanly with cosine distance space).
@@ -268,6 +337,7 @@ def build_index() -> dict[str, Any]:
             "fingerprint": fingerprint,
         }
         _meta_path().write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _FINGERPRINT_CACHE[collection_name] = fingerprint
         return summary
 
 
@@ -291,11 +361,17 @@ def _needs_rebuild(db_path: Path, collection_name: str, docs: list[Document]) ->
     return False
 
 
-def get_store() -> Chroma:
-    """Return the persistent ChromaDB store, ensuring cosine similarity and fresh index state."""
+def get_store(verify_disk: bool = False) -> Chroma:
+    """Return the persistent ChromaDB store using O(1) cache fast path once verified."""
+    collection_name = chroma_collection()
+    if not verify_disk and collection_name in _STORE_CACHE:
+        return _STORE_CACHE[collection_name]
+
     with _RAG_LOCK:
+        if not verify_disk and collection_name in _STORE_CACHE:
+            return _STORE_CACHE[collection_name]
+
         db_path = chroma_dir()
-        collection_name = chroma_collection()
         docs = load_source_docs()
 
         if _needs_rebuild(db_path, collection_name, docs):
@@ -308,34 +384,68 @@ def get_store() -> Chroma:
                 persist_directory=str(db_path),
                 collection_metadata={"hnsw:space": DISTANCE_SPACE},
             )
+            saved = _read_meta()
+            _FINGERPRINT_CACHE[collection_name] = str(saved.get("fingerprint", "default"))
         return _STORE_CACHE[collection_name]
 
 
 def retrieve(query: str, k: int = 5) -> list[dict[str, Any]]:
-    """Retrieve top-k chunks ranked by ChromaDB cosine similarity."""
+    """Hybrid search (Dense ChromaDB cosine + BM25 + RRF) with multi-signal reranking."""
+    norm_q = " ".join((query or "").strip().lower().split())
+    k_int = int(k)
+    cache_key = (norm_q, k_int)
+    if cache_key in _RETRIEVE_CACHE:
+        return [dict(h) for h in _RETRIEVE_CACHE[cache_key]]
+
     store = get_store()
-    results = store.similarity_search_with_score(query, k=int(k))
-    hits: list[dict[str, Any]] = []
-    for doc, distance in results:
+    total_count = store._collection.count()
+    if total_count == 0:
+        return []
+
+    fetch_k = min(total_count, max(k_int * 3, 18))
+    query_vec = list(_cached_embed_query(norm_q or query))
+    raw = store._collection.query(
+        query_embeddings=[query_vec],
+        n_results=fetch_k,
+        include=["documents", "metadatas", "distances"],
+    )
+    docs_list = (raw.get("documents") or [[]])[0]
+    metas_list = (raw.get("metadatas") or [[]])[0]
+    dists_list = (raw.get("distances") or [[]])[0]
+
+    dense_hits: list[dict[str, Any]] = []
+    for text, meta, distance in zip(docs_list, metas_list, dists_list):
+        m = meta or {}
         dist = float(distance)
         cosine_sim = round(max(0.0, min(1.0, 1.0 - dist)), 4)
-        hits.append(
+        dense_hits.append(
             {
-                "text": doc.page_content,
-                "source": doc.metadata.get("source", "unknown"),
-                "title": doc.metadata.get("title", ""),
-                "section": doc.metadata.get("section", ""),
-                "subsection": doc.metadata.get("subsection", ""),
-                "chunk_index": doc.metadata.get("chunk_index", 0),
+                "text": text,
+                "source": m.get("source", "unknown"),
+                "title": m.get("title", ""),
+                "section": m.get("section", ""),
+                "subsection": m.get("subsection", ""),
+                "chunk_index": int(m.get("chunk_index", 0)),
                 "cosine_similarity": cosine_sim,
                 "cosine_distance": round(dist, 4),
             }
         )
-    return hits
+
+    bm25_hits = _get_bm25_index().search(query, top_k=fetch_k)
+    hits = hybrid_fuse_and_rerank(query, dense_hits, bm25_hits, top_k=k_int)
+
+    if len(_RETRIEVE_CACHE) >= 256:
+        _RETRIEVE_CACHE.pop(next(iter(_RETRIEVE_CACHE)))
+    _RETRIEVE_CACHE[cache_key] = hits
+    return [dict(h) for h in hits]
 
 
 def list_indexed_sources() -> list[dict[str, Any]]:
     """List every source document currently stored in ChromaDB with its sections and chunk counts."""
+    global _INDEXED_SOURCES_CACHE
+    if _INDEXED_SOURCES_CACHE is not None:
+        return [dict(item) for item in _INDEXED_SOURCES_CACHE]
+
     store = get_store()
     data = store._collection.get(include=["metadatas"])
     by_source: dict[str, dict[str, Any]] = {}
@@ -349,11 +459,15 @@ def list_indexed_sources() -> list[dict[str, Any]]:
         sec = meta.get("section")
         if sec and sec not in entry["sections"]:
             entry["sections"].append(sec)
-    return [by_source[k] for k in sorted(by_source)]
+    _INDEXED_SOURCES_CACHE = [by_source[k] for k in sorted(by_source)]
+    return [dict(item) for item in _INDEXED_SOURCES_CACHE]
 
 
 def get_source_chunks(source: str) -> list[dict[str, Any]]:
-    """Return all ordered chunks for a specific indexed file from ChromaDB."""
+    """Return all ordered chunks for a specific indexed file from ChromaDB (cached)."""
+    if source in _SOURCE_CHUNKS_CACHE:
+        return [dict(x) for x in _SOURCE_CHUNKS_CACHE[source]]
+
     store = get_store()
     data = store._collection.get(where={"source": source}, include=["documents", "metadatas"])
     items: list[dict[str, Any]] = []
@@ -368,7 +482,8 @@ def get_source_chunks(source: str) -> list[dict[str, Any]]:
             }
         )
     items.sort(key=lambda x: x["chunk_index"])
-    return items
+    _SOURCE_CHUNKS_CACHE[source] = items
+    return [dict(x) for x in items]
 
 
 def get_rag_stats() -> dict[str, Any]:

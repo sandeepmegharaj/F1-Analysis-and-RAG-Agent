@@ -4,6 +4,8 @@ from __future__ import annotations
 import functools
 import json
 import re
+import threading
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -18,7 +20,23 @@ from .guardrails import (
     sanitize_retrieved_chunk,
     validate_user_query,
 )
-from .rag import get_source_chunks, list_indexed_sources, retrieve
+from .rag import (
+    get_cached_fingerprint,
+    get_source_chunks,
+    list_indexed_sources,
+    retrieve,
+)
+
+_RESPONSE_CACHE: dict[tuple[str, str, str, str], tuple[float, str, dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL_SEC = 600.0
+_CACHE_MAX_ENTRIES = 128
+
+
+def clear_response_cache() -> None:
+    """Clear cached RAG responses (call after index rebuild or file upload)."""
+    with _CACHE_LOCK:
+        _RESPONSE_CACHE.clear()
 
 SYSTEM_PROMPT = """You are Apex Agent, a strictly source-grounded Formula 1 RAG Agent.
 
@@ -52,7 +70,10 @@ def _get_llm():
             api_version=secret("AZURE_OPENAI_API_VERSION", "azure_openai", default="2024-02-15-preview"),
             azure_deployment=secret("AZURE_OPENAI_DEPLOYMENT", "azure_openai", default="gpt-4o"),
             temperature=0.1,
-            max_tokens=900,
+            max_tokens=700,
+            streaming=True,
+            timeout=20,
+            max_retries=1,
         )
 
     openai_key = secret("OPENAI_API_KEY", "openai", "api_key")
@@ -61,12 +82,26 @@ def _get_llm():
             api_key=openai_key,
             model=secret("OPENAI_CHAT_MODEL", "openai", "chat_model", "gpt-4o"),
             temperature=0.1,
-            max_tokens=900,
+            max_tokens=700,
+            streaming=True,
+            timeout=20,
+            max_retries=1,
         )
 
     raise RuntimeError(
         "Missing LLM credentials. Add Azure OpenAI or OpenAI credentials to .env or .streamlit/secrets.toml."
     )
+
+
+def warm_llm_connection() -> None:
+    """Pre-initialize the LLM HTTP client and TLS keep-alive pool in a background thread."""
+    if not has_llm_credentials():
+        return
+    try:
+        llm = _get_llm()
+        llm.invoke([HumanMessage(content="ok")], max_tokens=1)
+    except Exception:
+        pass
 
 
 def has_llm_credentials() -> bool:
@@ -99,7 +134,7 @@ def get_agent_tools_catalog() -> list[dict[str, str]]:
     return [
         {
             "name": "search_f1_knowledge(query, top_k)",
-            "purpose": "Queries ChromaDB with dense vector embeddings using cosine similarity (hnsw:space='cosine') and ranks top-k relevant chunks.",
+            "purpose": "Runs hybrid retrieval (ChromaDB cosine similarity + pure-Python BM25 lexical search + Reciprocal Rank Fusion) followed by multi-signal header/phrase reranking.",
         },
         {
             "name": "get_knowledge_file_contents(filename)",
@@ -145,17 +180,37 @@ def _prepare_rag_turn(
         }
 
     # Include previous user turn context for short follow-up questions (e.g. "Which use Ferrari?")
+    prev_user_ctx = ""
     retrieval_query = cleaned_q
     if chat_history and len(cleaned_q.split()) <= 8:
         prev_users = [m.get("content", "") for m in chat_history if m.get("role") == "user"]
         if prev_users:
+            prev_user_ctx = prev_users[-1].strip().lower()
             retrieval_query = f"{prev_users[-1]} — {cleaned_q}"
 
-    hits = retrieve(retrieval_query, k=6)
+    # Fast exact-query response cache (only checked AFTER validate_user_query guardrail passes)
+    norm_q = " ".join(cleaned_q.lower().split())
+    fingerprint = get_cached_fingerprint()
+    cache_key = (norm_q, persona, prev_user_ctx, fingerprint)
+    with _CACHE_LOCK:
+        cached = _RESPONSE_CACHE.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _CACHE_TTL_SEC:
+            _, cached_answer, cached_meta = cached
+            return {
+                "fast_reply": cached_answer,
+                "sources": [dict(s) for s in cached_meta["sources"]],
+                "tool_calls": [dict(t) for t in cached_meta["tool_calls"]],
+                "guardrail": cached_meta["guardrail"],
+                "cache_hit": True,
+            }
+
+    is_exhaustive = bool(_EXHAUSTIVE_RE.search(cleaned_q))
+    top_k = 6 if is_exhaustive else 4
+    hits = retrieve(retrieval_query, k=top_k)
     tool_calls: list[dict[str, Any]] = [
         {
             "tool": "search_f1_knowledge",
-            "args": {"query": retrieval_query, "top_k": 6},
+            "args": {"query": retrieval_query, "top_k": top_k},
             "result_count": len(hits),
         }
     ]
@@ -166,11 +221,11 @@ def _prepare_rag_turn(
             {"tool": "list_knowledge_files", "args": {}, "result_count": len(catalog_info)}
         )
 
-    # Auto-expand full file chunks from ChromaDB when exhaustive intent is detected or one file dominates
-    if hits:
+    # Auto-expand full file chunks ONLY for exhaustive list/all queries (prevents prompt bloat)
+    if hits and is_exhaustive:
         top_source = hits[0]["source"]
         top_sim = float(hits[0].get("cosine_similarity", 0.0))
-        if (_EXHAUSTIVE_RE.search(cleaned_q) and top_sim >= 0.30) or (top_sim >= 0.55):
+        if top_sim >= 0.30:
             sim_lookup = {
                 (h["source"], h.get("chunk_index")): h["cosine_similarity"]
                 for h in hits
@@ -184,7 +239,7 @@ def _prepare_rag_turn(
                 if key not in existing_keys:
                     hits.append({**ch, "cosine_similarity": sim_lookup.get(key)})
                     added += 1
-            if added or _EXHAUSTIVE_RE.search(cleaned_q):
+            if added or is_exhaustive:
                 tool_calls.append(
                     {
                         "tool": "get_knowledge_file_contents",
@@ -192,6 +247,16 @@ def _prepare_rag_turn(
                         "result_count": len(full_chunks),
                     }
                 )
+    elif len(hits) > 2:
+        # Trim low-relevance noise chunks on targeted queries while preserving top reranked hits
+        max_rerank = float(hits[0].get("rerank_score", hits[0].get("cosine_similarity", 0.0)))
+        filtered = [
+            h for idx, h in enumerate(hits)
+            if idx < 2
+            or float(h.get("rerank_score", 0.0)) >= max(0.35, max_rerank - 0.25)
+            or float(h.get("cosine_similarity", 0.0)) >= 0.48
+        ]
+        hits = filtered
 
     sims = [
         float(h["cosine_similarity"])
@@ -264,6 +329,7 @@ def _prepare_rag_turn(
         "sources": hits,
         "tool_calls": tool_calls,
         "guardrail": "passed",
+        "cache_key": cache_key,
     }
 
 
@@ -278,6 +344,7 @@ def stream_rag_agent(
         "sources": prep["sources"],
         "tool_calls": prep["tool_calls"],
         "guardrail": prep["guardrail"],
+        "cache_hit": bool(prep.get("cache_hit", False)),
     }
 
     if "fast_reply" in prep:
@@ -287,15 +354,31 @@ def stream_rag_agent(
         return _fast_gen(), meta
 
     llm = _get_llm()
+    cache_key = prep.get("cache_key")
 
     def _token_gen() -> Iterator[str]:
         collected: list[str] = []
         for chunk in llm.stream(prep["messages"]):
             token = getattr(chunk, "content", "") or ""
             if token:
-                collected.append(token)
                 safe_piece = sanitize_llm_output(token)
+                collected.append(safe_piece)
                 yield safe_piece
+
+        full_text = "".join(collected).strip()
+        if cache_key and full_text:
+            with _CACHE_LOCK:
+                if len(_RESPONSE_CACHE) >= _CACHE_MAX_ENTRIES:
+                    _RESPONSE_CACHE.pop(next(iter(_RESPONSE_CACHE)))
+                _RESPONSE_CACHE[cache_key] = (
+                    time.monotonic(),
+                    full_text,
+                    {
+                        "sources": meta["sources"],
+                        "tool_calls": meta["tool_calls"],
+                        "guardrail": meta["guardrail"],
+                    },
+                )
 
     return _token_gen(), meta
 

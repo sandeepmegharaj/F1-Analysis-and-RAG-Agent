@@ -202,12 +202,18 @@ def ensure_rag_ready() -> dict:
 
 @st.cache_resource
 def start_background_rag_warmup() -> bool:
-    """Warm ChromaDB + embeddings silently in a background thread after UI paint."""
+    """Warm ChromaDB, ONNX embeddings, and LLM TLS connection in background after UI paint."""
     def _warm() -> None:
         try:
             from f1_agent.rag import get_store
 
             get_store()
+        except Exception:
+            pass
+        try:
+            from f1_agent.agent import warm_llm_connection
+
+            warm_llm_connection()
         except Exception:
             pass
 
@@ -265,9 +271,20 @@ def render_retrieval_details(sources: list[dict], tool_calls: list[dict]) -> Non
         st.caption(f"Agent retrieval tools: {tools_used}")
     for idx, hit in enumerate(sources, start=1):
         sim = hit.get("cosine_similarity")
-        sim_label = f"cosine similarity `{sim:.3f}`" if isinstance(sim, (int, float)) else "full-file chunk"
+        bm25 = hit.get("bm25_score")
+        rrf = hit.get("rrf_score")
+        rerank = hit.get("rerank_score")
+        if isinstance(rerank, (int, float)) and isinstance(sim, (int, float)):
+            score_label = (
+                f"rerank `{rerank:.3f}` · cosine `{sim:.3f}` · "
+                f"BM25 `{float(bm25 or 0.0):.2f}` · RRF `{float(rrf or 0.0):.4f}`"
+            )
+        elif isinstance(sim, (int, float)):
+            score_label = f"cosine similarity `{sim:.3f}`"
+        else:
+            score_label = "full-file chunk"
         sec = hit.get("section") or hit.get("title") or "Document body"
-        st.markdown(f"**{idx}. `{hit.get('source', 'unknown')}`** · {sec} · {sim_label}")
+        st.markdown(f"**{idx}. `{hit.get('source', 'unknown')}`** · {sec} · {score_label}")
         snippet = (hit.get("text") or "").strip()
         st.caption(snippet[:320] + ("…" if len(snippet) > 320 else ""))
 
@@ -444,11 +461,18 @@ if section == "RAG Agent":
                         sources = meta.get("sources", [])
                         tool_calls = meta.get("tool_calls", [])
                         guardrail_tag = meta.get("guardrail", "passed")
-                        render_retrieval_details(sources, tool_calls)
+                        cache_hit = bool(meta.get("cache_hit", False))
+                        if sources:
+                            top_src = sources[0].get("source", "")
+                            top_sim = sources[0].get("cosine_similarity")
+                            sim_txt = f" · top cosine `{top_sim:.3f}`" if isinstance(top_sim, (int, float)) else ""
+                            st.caption(f"Primary source: `{top_src}`{sim_txt}" + (" · cache hit" if cache_hit else ""))
                         if guardrail_tag == "prompt_injection_blocked":
                             label = "Blocked by AI security guardrail"
                         elif guardrail_tag == "low_cosine_similarity_gate":
                             label = "Outside knowledge base threshold"
+                        elif cache_hit:
+                            label = f"Instant cache hit · {len(sources)} grounded excerpts"
                         elif sources:
                             label = f"Grounded in {len(sources)} knowledge excerpts"
                         else:
@@ -498,9 +522,9 @@ elif section == "Architecture & Modes":
     from f1_agent.rag import build_index, list_indexed_sources, retrieve
 
     render_hero(
-        "INTERVIEWER & TECHNICAL REFERENCE",
-        "RAG Architecture, Vector DB & Agent Modes",
-        "Full technical internals for engineering review: Markdown chunking, embeddings, ChromaDB cosine similarity, agent tool routing, and runtime diagnostics.",
+        "TECHNICAL REFERENCE",
+        "Architecture, RAG Evolution & Security",
+        "Concise overview of how Apex Agent evolved from Naive RAG to a guarded, low-latency Hybrid RAG pipeline.",
         use_photo=False,
     )
 
@@ -513,87 +537,91 @@ elif section == "Architecture & Modes":
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Knowledge files", rag_stats["sources"])
         c2.metric("Vector chunks", rag_stats["chunks"])
-        c3.metric("Similarity metric", rag_stats["distance_metric"].capitalize())
-        c4.metric("Embedding dimension", rag_stats["embedding_dimension"])
+        c3.metric("Search mode", "Hybrid + Rerank")
+        c4.metric("Embedding dim", rag_stats["embedding_dimension"])
         st.caption(
-            f"Collection: `{rag_stats['collection']}` · Embedding model: `{rag_stats['embedding_model']}` · "
-            f"Chunking: `{rag_stats['strategy']}` (`chunk_size={rag_stats['chunk_size']}`, `overlap={rag_stats['chunk_overlap']}`)"
+            f"`{rag_stats['collection']}` · `{rag_stats['distance_metric']}` + BM25 + RRF · "
+            f"`{rag_stats['embedding_model']}` · `{rag_stats['strategy']}` ({rag_stats['chunk_size']}/{rag_stats['chunk_overlap']})"
         )
 
     col_a, col_b = st.columns(2)
     with col_a:
-        if st.button("Rebuild / refresh ChromaDB vector index", icon=":material/refresh:", width="stretch"):
+        if st.button("Rebuild vector index", icon=":material/refresh:", width="stretch"):
             try:
-                with st.spinner("Re-chunking, embedding, and rebuilding ChromaDB (cosine)…"):
+                with st.spinner("Rebuilding ChromaDB (cosine) + BM25…"):
                     result = build_index()
+                    from f1_agent.agent import clear_response_cache
+
+                    clear_response_cache()
                 ensure_rag_ready.clear()
-                st.success(
-                    f"Indexed {result['sources']} files into {result['chunks']} chunks using `{result['distance_metric']}` similarity."
-                )
+                st.success(f"Indexed {result['sources']} files → {result['chunks']} chunks.")
                 st.rerun()
             except Exception as exc:
                 st.error(str(exc))
     with col_b:
-        if st.button("Replay F1 → Apex Agent intro", icon=":material/replay:", width="stretch"):
+        if st.button("Replay F1 → Apex intro", icon=":material/replay:", width="stretch"):
             st.session_state.intro_token = f"replay_{time.time_ns()}"
             st.rerun()
 
-    st.subheader("System & agent architecture diagrams", icon=":material/schema:")
+    st.subheader("System & agent diagrams", icon=":material/schema:")
     img_sys = ROOT / "docs" / "images" / "f1_system_architecture.png"
     img_agent = ROOT / "docs" / "images" / "f1_agent_architecture.png"
     if img_sys.exists():
         st.image(
             str(img_sys),
-            caption="Formula 1 AI Data Engineering & Intelligent Q&A System (Note: live app runs strictly as the RAG pipeline without Gold SQL execution).",
+            caption="End-to-end system architecture (live app runs strictly as the RAG pipeline; no SQL execution).",
             alt="System architecture diagram illustrating Databricks data engineering and the RAG Q&A assistant",
             width="stretch",
         )
     if img_agent.exists():
         st.image(
             str(img_agent),
-            caption="Apex Agent Architecture, Knowledge Retrieval & Grounded Synthesis",
+            caption="Apex Agent architecture and retrieval flow.",
             alt="Agent architecture diagram showing user query flow, ChromaDB retrieval, and LLM synthesis",
             width="stretch",
         )
 
-    st.subheader("End-to-end RAG pipeline", icon=":material/account_tree:")
-    flow = [
-        ("1 · Knowledge ingestion", "Loads curated F1 Markdown and text files from knowledge_base/."),
-        (
-            "2 · Markdown-aware chunking",
-            "Splits via MarkdownHeaderTextSplitter (#, ##, ###) then RecursiveCharacterTextSplitter with overlap, preserving heading breadcrumbs in every chunk.",
-        ),
-        (
-            "3 · Dense vector embeddings",
-            "Encodes chunks and queries into 384d semantic vectors using Local Chroma ONNX (all-MiniLM-L6-v2), or Azure OpenAI / OpenAI embeddings when configured.",
-        ),
-        (
-            "4 · ChromaDB cosine vector database",
-            "Persists vectors in ChromaDB explicitly configured with hnsw:space='cosine' and auto-verifies collection metadata and content fingerprints.",
-        ),
-        (
-            "5 · Guarded streaming RAG agent",
-            "Runs input prompt-injection guardrails, cosine retrieval + auto full-file expansion in ~10ms, XML context isolation, token streaming via AzureChatOpenAI/ChatOpenAI, and output DLP redaction.",
-        ),
-    ]
-    for idx, (title, desc) in enumerate(flow):
-        st.markdown(f'<div class="node"><strong>{title}</strong><br><span class="small">{desc}</span></div>', unsafe_allow_html=True)
-        if idx < len(flow) - 1:
-            st.markdown('<div class="arrow">↓</div>', unsafe_allow_html=True)
+    st.subheader("Transition: Naive RAG → Modern Hybrid RAG", icon=":material/compare_arrows:")
+    img_naive = ROOT / "docs" / "images" / "naive_rag.png"
+    img_adv = ROOT / "docs" / "images" / "advanced_rag_rerank.png"
 
-    st.subheader("Apex Agent internals & response modes", icon=":material/tune:")
+    with st.container(border=True):
+        st.markdown("**0 · Naive RAG (Previous baseline)**")
+        if img_naive.exists():
+            st.image(
+                str(img_naive),
+                alt="Naive RAG pipeline: document chunking, embedding, vector DB, top-k similarity search, and LLM generation",
+                width="stretch",
+            )
+        st.caption(
+            "Fixed chunking → dense embedding → `top-k` similarity only → LLM. "
+            "**Gaps:** orphaned headers, missed exact terms (`#43`, `VCARB`, `session_type`), truncated lists, no relevance gate."
+        )
+
+    with st.container(border=True):
+        st.markdown("**1 · Modern Hybrid RAG with Rerank (Current Apex Agent)**")
+        if img_adv.exists():
+            st.image(
+                str(img_adv),
+                alt="Modern RAG pipeline: retrieval optimization, core search, hybrid search and reranking, post-retrieval compression, and generation",
+                width="stretch",
+            )
+        st.markdown(
+            "- **Retrieval optimization:** Markdown-header chunking (`900/120` + heading breadcrumbs), follow-up query rewriting, accent folding (`Montmelo` → `Montmeló`).\n"
+            "- **Core search:** ChromaDB dense cosine (`hnsw:space='cosine'`) + pure-Python Okapi BM25 (`k1=1.5, b=0.75`).\n"
+            "- **Hybrid fusion & reranking:** RRF (`k=60`) → weighted rerank (`0.50` cosine + `0.30` BM25 + `0.20` header/phrase boost).\n"
+            "- **Post-retrieval compression:** Targeted queries keep top 2+ relevant chunks (`k=4`); exhaustive queries auto-expand full file chunks; XML isolation + `0.22` cosine gate.\n"
+            "- **Generation:** Streaming `gpt-4o` (`temp=0.1`, `max_tokens=700`), DLP redaction, `[filename.md]` citations, O(1) caches + TTL response cache."
+        )
+
+    st.subheader("Agent tools & modes", icon=":material/tune:")
     with st.container(border=True):
         st.markdown(
-            "- **Fast Streaming Synthesis:** Pre-retrieves ChromaDB cosine chunks upfront and streams tokens via `st.write_stream` for sub-second time-to-first-token.\n"
-            "- **Exhaustive Coverage Expansion:** Detects list/all queries (`all`, `every`, `21 countries`, `10 teams`) or dominant single-file matches and pulls all ordered chunks from that file in ChromaDB so items are never truncated.\n"
-            "- **Pit Wall Pro vs. Team Radio:** Switches response tone between concise editorial analysis and authentic F1 race-engineer radio delivery while enforcing identical source-only grounding.\n"
-            "- **Conversation Memory Window:** Retains the last 4 turns in context and augments short follow-up questions with the prior user turn during vector retrieval."
+            "**Modes:** `Pit Wall Pro` (editorial) · `Team Radio` (F1 radio tone) — both strictly source-grounded with 4-turn history.\n\n"
+            + "\n".join(f"- **`{t['name']}`** — {t['purpose']}" for t in get_agent_tools_catalog())
         )
-        for t in get_agent_tools_catalog():
-            st.markdown(f"- **`{t['name']}`** — {t['purpose']}")
 
     st.subheader("AI & RAG security guardrails", icon=":material/security:")
-    st.caption("Six defense-in-depth controls implemented in `f1_agent/guardrails.py`, `f1_agent/agent.py`, and `app.py`:")
     g_cols = st.columns(2)
     for idx, g in enumerate(get_guardrail_catalog()):
         with g_cols[idx % 2]:
@@ -601,14 +629,14 @@ elif section == "Architecture & Modes":
                 st.markdown(f"**{g['layer']}** · `{g['scope']}`")
                 st.caption(g["control"])
 
-    st.subheader("Cosine similarity retrieval inspector", icon=":material/search:")
+    st.subheader("Hybrid search & reranking inspector", icon=":material/search:")
     with st.form("similarity_tester"):
         test_query = st.text_input(
-            "Vector search query",
-            placeholder="e.g. Which teams use Ferrari powertrains in 2024?",
+            "Hybrid search query",
+            placeholder="e.g. Who drives #43? or Which teams use Ferrari powertrains?",
         )
         top_k = st.slider("Top-K chunks", min_value=1, max_value=10, value=4)
-        submitted = st.form_submit_button("Run cosine similarity search", icon=":material/manage_search:")
+        submitted = st.form_submit_button("Run hybrid search + rerank", icon=":material/manage_search:")
 
     if submitted and test_query.strip():
         hits = retrieve(test_query.strip(), k=top_k)
@@ -616,7 +644,8 @@ elif section == "Architecture & Modes":
             with st.container(border=True):
                 st.markdown(
                     f"**#{rank} · `{hit['source']}`** · {hit.get('section') or hit.get('title') or 'Body'} "
-                    f"— cosine similarity: **`{hit['cosine_similarity']:.4f}`** (distance `{hit['cosine_distance']:.4f}`)"
+                    f"— rerank: **`{hit.get('rerank_score', 0.0):.4f}`** · cosine: `{hit['cosine_similarity']:.4f}` · "
+                    f"BM25: `{hit.get('bm25_score', 0.0):.2f}` · RRF: `{hit.get('rrf_score', 0.0):.5f}`"
                 )
                 st.caption(hit["text"])
 
@@ -652,6 +681,9 @@ elif section == "Knowledge Files":
         if saved_count:
             with st.spinner("Updating knowledge index…"):
                 build_index()
+                from f1_agent.agent import clear_response_cache
+
+                clear_response_cache()
             ensure_rag_ready.clear()
             st.success(f"Validated and indexed {saved_count} file(s).")
             st.rerun()
