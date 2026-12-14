@@ -286,7 +286,7 @@ def render_retrieval_details(sources: list[dict], tool_calls: list[dict]) -> Non
         sec = hit.get("section") or hit.get("title") or "Document body"
         st.markdown(f"**{idx}. `{hit.get('source', 'unknown')}`** · {sec} · {score_label}")
         snippet = (hit.get("text") or "").strip()
-        st.caption(snippet[:320] + ("…" if len(snippet) > 320 else ""))
+        st.text(snippet[:320] + ("…" if len(snippet) > 320 else ""))
 
 
 def render_example_questions(compact: bool = False) -> None:
@@ -648,7 +648,7 @@ elif section == "Architecture & Modes":
                     f"— rerank: **`{hit.get('rerank_score', 0.0):.4f}`** · cosine: `{hit['cosine_similarity']:.4f}` · "
                     f"BM25: `{hit.get('bm25_score', 0.0):.2f}` · RRF: `{hit.get('rrf_score', 0.0):.5f}`"
                 )
-                st.caption(hit["text"])
+                st.text(hit["text"])
 
     with st.expander("Indexed collections & chunk breakdown", icon=":material/inventory_2:"):
         for src in list_indexed_sources():
