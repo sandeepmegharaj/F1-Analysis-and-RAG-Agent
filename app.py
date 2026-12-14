@@ -388,6 +388,15 @@ if section == "RAG Agent":
         "Ask anything covered in the Formula 1 knowledge dossiers — 2024 teams and drivers, Grand Prix circuits, regulations, and championship records.",
         use_photo=True,
     )
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button(
+            "Replay F1 intro",
+            key="landing_replay_intro",
+            icon=":material/replay:",
+            width="content",
+        ):
+            st.session_state.intro_token = f"replay_{time.time_ns()}"
+            st.rerun()
 
     telemetry = st.session_state.track_telemetry
     track_res = render_f1_race_track(

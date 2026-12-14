@@ -257,4 +257,5 @@ def _ensure_intro_component():
 def render_intro_splash(*, token: str = "v1") -> None:
     """Render the one-time F1 -> Apex Agent cinematic intro overlay."""
     comp = _ensure_intro_component()
-    comp(key="apex_intro_overlay", data={"token": token})
+    # Dynamic key per token guarantees a fresh DOM mount & CSS animation restart on replay.
+    comp(key=f"apex_intro_{token}", data={"token": token})
