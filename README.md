@@ -9,9 +9,15 @@ Formula 1 AI assistant built on a strict, security-guarded Retrieval-Augmented G
 
 ## Architecture
 
-![Formula 1 AI Data Engineering & Intelligent Q&A System](docs/images/f1_system_architecture.png)
+### Transition: Naive RAG → Modern Hybrid RAG
 
-![Recruiter-Facing Agent Architecture](docs/images/f1_agent_architecture.png)
+![Naive RAG](docs/images/naive_rag.png)
+
+![Modern Hybrid RAG with Rerank](docs/images/advanced_rag_rerank.png)
+
+### System Architecture
+
+![Formula 1 AI Data Engineering & Intelligent Q&A System](docs/images/f1_system_architecture.png)
 
 ### RAG Pipeline
 1. **Knowledge Ingestion (`knowledge_base/`)**: Loads F1 Markdown and text documents (`f1_2024_season_and_regulations.md`, `f1_circuits_and_countries.md`, `f1_records_and_history.md`, `project_architecture.md`).

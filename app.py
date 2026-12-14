@@ -563,24 +563,6 @@ elif section == "Architecture & Modes":
             st.session_state.intro_token = f"replay_{time.time_ns()}"
             st.rerun()
 
-    st.subheader("System & agent diagrams", icon=":material/schema:")
-    img_sys = ROOT / "docs" / "images" / "f1_system_architecture.png"
-    img_agent = ROOT / "docs" / "images" / "f1_agent_architecture.png"
-    if img_sys.exists():
-        st.image(
-            str(img_sys),
-            caption="End-to-end system architecture (live app runs strictly as the RAG pipeline; no SQL execution).",
-            alt="System architecture diagram illustrating Databricks data engineering and the RAG Q&A assistant",
-            width="stretch",
-        )
-    if img_agent.exists():
-        st.image(
-            str(img_agent),
-            caption="Apex Agent architecture and retrieval flow.",
-            alt="Agent architecture diagram showing user query flow, ChromaDB retrieval, and LLM synthesis",
-            width="stretch",
-        )
-
     st.subheader("Transition: Naive RAG → Modern Hybrid RAG", icon=":material/compare_arrows:")
     img_naive = ROOT / "docs" / "images" / "naive_rag.png"
     img_adv = ROOT / "docs" / "images" / "advanced_rag_rerank.png"
@@ -612,6 +594,16 @@ elif section == "Architecture & Modes":
             "- **Hybrid fusion & reranking:** RRF (`k=60`) → weighted rerank (`0.50` cosine + `0.30` BM25 + `0.20` header/phrase boost).\n"
             "- **Post-retrieval compression:** Targeted queries keep top 2+ relevant chunks (`k=4`); exhaustive queries auto-expand full file chunks; XML isolation + `0.22` cosine gate.\n"
             "- **Generation:** Streaming `gpt-4o` (`temp=0.1`, `max_tokens=700`), DLP redaction, `[filename.md]` citations, O(1) caches + TTL response cache."
+        )
+
+    st.subheader("System architecture diagram", icon=":material/schema:")
+    img_sys = ROOT / "docs" / "images" / "f1_system_architecture.png"
+    if img_sys.exists():
+        st.image(
+            str(img_sys),
+            caption="End-to-end system architecture (live app runs strictly as the RAG pipeline; no SQL execution).",
+            alt="System architecture diagram illustrating Databricks data engineering and the RAG Q&A assistant",
+            width="stretch",
         )
 
     st.subheader("Agent tools & modes", icon=":material/tune:")
